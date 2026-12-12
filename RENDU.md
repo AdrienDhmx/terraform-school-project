@@ -56,3 +56,41 @@ La base de données est sortie de l'instance EC2 et confiée à un service manag
 
 - Le rôle de notre compte de lab n'a pas le droit d'utiliser AWS Cloud9. Le secret est donc créé par Terraform plutôt qu'avec le *Script-1*, et la migration (*Script-3*) a été lancée en SSH depuis les instances EC2.
 - On n'avait pas supprimé la base RDS entre deux sessions de lab ce qui à consommer une bonne partie de 50$ offert.
+
+
+## Phase 3 : Mise en œuvre de la haute disponibilité et de la capacité de mise à l'échelle élevée
+
+![Schema Phase 3](./resources/Phase3.svg)
+
+### Choix techniques
+
+Le serveur web unique de la phase 2 est remplacé par un groupe d'instances identiques, réparties sur deux zones de disponibilité, derrière un load balancer.
+
+- **Réseau :** un second sous-réseau public `10.0.4.0/24` est ajouté dans `us-east-1b`.
+- **Équilibreur de charge :** un Application Load Balancer public écoute en HTTP sur le port 80 et répartit les requêtes vers un target group. Le health check sur `/` toutes les 15 s retire automatiquement une instance défaillante. Il est le seul point d'entrée de l'application.
+- **Auto Scaling group :** au minimum 2 instances (une par zone, pour la haute disponibilité) et au maximum 4. Une politique de target tracking maintient le CPU moyen autour de 50 %. De cette façon, CloudWatch ajoute des instances quand la charge monte et en retire quand elle redescend. Son health check est celui de lu load balancer, donc une instance qui ne répond plus est remplacée. Un instance refresh remplace les instances progressivement quand le modèle de lancement change.
+- **Sécurité :**
+    - SG du load balancer : port 80 depuis Internet.
+    - SG des serveurs web : port 80 uniquement depuis le SG du load balancer. Les instances ne sont plus joignables directement en HTTP mais le port 22 est conservé pour l'accès en ssh.
+    - SG de la bdd : port 3306 uniquement depuis le SG des serveurs web.
+- Pour limiter les coûts on créé des instances `t3.micro` en considérant que le scaling horizontal compense leur faible puissance
+
+### Résultats obtenus
+
+L'application est accessible via l'URL du load balancer. L'ajout, la modification et la suppression d'étudiants fonctionnent et les servies des différentes instances renvoient toutes les mêmes données.
+Au démarrage, le load balancer a lancé une instance dans `us-east-1a` et une dans `us-east-1b`.
+
+**Test de charge** (Script-2, `loadtest --rps 1000 -c 500 -k`, limité à 7 minutes) :
+
+| Mesure | Résultat |
+| --- | --- |
+| Requêtes envoyées | 419 881 (1 000 req/s pendant 420 s) |
+| Erreurs | 7 (0,002 %) |
+| Latence moyenne | 142 ms |
+| Latence médiane / p95 / p99 | 122 ms / 232 ms / 351 ms |
+
+Avec la mise à l'échelle, le CPU moyen du groupe est passé de 22 % à 61 %. L'alarme CloudWatch s'est déclenchée et le load balancer est passé de 2 à 3 instances**. Une fois le test terminé, l'alarme basse (`AlarmLow`) a ramené automatiquement le load balancer à 2 instances (scale in) environ 15 minutes plus tard.
+
+### Problèmes rencontrés
+
+- Terraform essayait de supprimer l'ancien SG des phases 1 et 2 avant de mettre à jour la règle du SG de la base qui le référençait encore. AWS refusait (`DependencyViolation`) et Terraform réessayait en boucle donc nous avons retiré la règle à la main, puis relancé avec `terraform apply`.

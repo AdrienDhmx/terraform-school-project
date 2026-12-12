@@ -10,23 +10,44 @@ module "vpc" {
   enable_dns_hostnames = true
 }
 
-resource "aws_security_group" "main" {
-  name        = "school_security_group"
-  description = "Security group for school access"
+resource "aws_security_group" "alb" {
+  name        = "school_alb_security_group"
+  description = "Load balancer: HTTP from the Internet"
   vpc_id      = module.vpc.vpc_id
-
-  ingress {
-    description = "SSH"
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
 
   ingress {
     description = "HTTP"
     from_port   = 80
     to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+resource "aws_security_group" "web" {
+  name        = "school_web_security_group"
+  description = "Web servers: HTTP from the load balancer only"
+  vpc_id      = module.vpc.vpc_id
+
+  ingress {
+    description     = "HTTP from the load balancer"
+    from_port       = 80
+    to_port         = 80
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+
+  ingress {
+    description = "SSH (administration)"
+    from_port   = 22
+    to_port     = 22
     protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
   }
@@ -63,6 +84,23 @@ resource "aws_route" "internet" {
 
 resource "aws_route_table_association" "main" {
   subnet_id      = aws_subnet.main.id
+  route_table_id = aws_route_table.main.id
+}
+
+resource "aws_subnet" "public_b" {
+  vpc_id     = module.vpc.vpc_id
+  cidr_block = "10.0.4.0/24"
+
+  availability_zone       = "us-east-1b"
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "school_public_subnet_b"
+  }
+}
+
+resource "aws_route_table_association" "public_b" {
+  subnet_id      = aws_subnet.public_b.id
   route_table_id = aws_route_table.main.id
 }
 
@@ -130,10 +168,10 @@ resource "aws_security_group" "database" {
   vpc_id      = module.vpc.vpc_id
 
   ingress {
-    description     = "MySQL from the web server"
+    description     = "MySQL from the web servers"
     from_port       = 3306
     to_port         = 3306
     protocol        = "tcp"
-    security_groups = [aws_security_group.main.id]
+    security_groups = [aws_security_group.web.id]
   }
 }
