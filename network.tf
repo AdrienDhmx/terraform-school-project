@@ -73,3 +73,67 @@ resource "aws_internet_gateway" "main" {
     Name = "main-igw"
   }
 }
+
+resource "aws_subnet" "private_a" {
+  vpc_id     = module.vpc.vpc_id
+  cidr_block = "10.0.2.0/24"
+
+  availability_zone = "us-east-1a"
+
+  tags = {
+    Name = "school_private_subnet_a"
+  }
+}
+
+resource "aws_subnet" "private_b" {
+  vpc_id     = module.vpc.vpc_id
+  cidr_block = "10.0.3.0/24"
+
+  availability_zone = "us-east-1b"
+
+  tags = {
+    Name = "school_private_subnet_b"
+  }
+}
+
+
+resource "aws_route_table" "private" {
+  vpc_id = module.vpc.vpc_id
+
+  tags = {
+    Name = "school_private_route_table"
+  }
+}
+
+resource "aws_route_table_association" "private_a" {
+  subnet_id      = aws_subnet.private_a.id
+  route_table_id = aws_route_table.private.id
+}
+
+resource "aws_route_table_association" "private_b" {
+  subnet_id      = aws_subnet.private_b.id
+  route_table_id = aws_route_table.private.id
+}
+
+resource "aws_db_subnet_group" "main" {
+  name       = "school_db_subnet_group"
+  subnet_ids = [aws_subnet.private_a.id, aws_subnet.private_b.id]
+
+  tags = {
+    Name = "school_db_subnet_group"
+  }
+}
+
+resource "aws_security_group" "database" {
+  name        = "school_database_security_group"
+  description = "Security group for the database"
+  vpc_id      = module.vpc.vpc_id
+
+  ingress {
+    description     = "MySQL from the web server"
+    from_port       = 3306
+    to_port         = 3306
+    protocol        = "tcp"
+    security_groups = [aws_security_group.main.id]
+  }
+}
