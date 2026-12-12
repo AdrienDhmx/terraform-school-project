@@ -1,0 +1,28 @@
+services:
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: STUDENTS
+      MYSQL_USER: nodeapp
+      MYSQL_PASSWORD: student12
+    volumes:
+      - ./local-db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "${APP_HOST_PORT:-8080}:3000"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-unodeapp", "-pstudent12"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    image: school-web:local
+    network_mode: "service:db"
+    environment:
+      AWS_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    depends_on:
+      db:
+        condition: service_healthy

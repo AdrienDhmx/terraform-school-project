@@ -22,6 +22,12 @@ variable "asg_cpu_target" {
   default     = 50
 }
 
+variable "app_image_tag" {
+  description = "Tag of the app image (in the ECR repository) run by the web servers"
+  type        = string
+  default     = "1.0.0"
+}
+
 variable "db_username" {
   description = "Master username of the RDS database"
   type        = string

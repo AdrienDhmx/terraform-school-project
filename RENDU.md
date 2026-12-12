@@ -68,7 +68,7 @@ Le serveur web unique de la phase 2 est remplacé par un groupe d'instances iden
 
 - **Réseau :** un second sous-réseau public `10.0.4.0/24` est ajouté dans `us-east-1b`.
 - **Équilibreur de charge :** un Application Load Balancer public écoute en HTTP sur le port 80 et répartit les requêtes vers un target group. Le health check sur `/` toutes les 15 s retire automatiquement une instance défaillante. Il est le seul point d'entrée de l'application.
-- **Auto Scaling group :** au minimum 2 instances (une par zone, pour la haute disponibilité) et au maximum 4. Une politique de target tracking maintient le CPU moyen autour de 50 %. De cette façon, CloudWatch ajoute des instances quand la charge monte et en retire quand elle redescend. Son health check est celui de lu load balancer, donc une instance qui ne répond plus est remplacée. Un instance refresh remplace les instances progressivement quand le modèle de lancement change.
+- **Auto Scaling group :** au minimum 2 instances (une par zone, pour la haute disponibilité) et au maximum 4. Une politique de target tracking maintient le CPU moyen autour de 50 %. De cette façon, CloudWatch ajoute des instances quand la charge monte et en retire quand elle redescend. Son health check est celui de lu load balancer, donc une instance qui ne répond plus est remplacée.
 - **Sécurité :**
     - SG du load balancer : port 80 depuis Internet.
     - SG des serveurs web : port 80 uniquement depuis le SG du load balancer. Les instances ne sont plus joignables directement en HTTP mais le port 22 est conservé pour l'accès en ssh.
@@ -94,3 +94,37 @@ Avec la mise à l'échelle, le CPU moyen du groupe est passé de 22 % à 61 %. L
 ### Problèmes rencontrés
 
 - Terraform essayait de supprimer l'ancien SG des phases 1 et 2 avant de mettre à jour la règle du SG de la base qui le référençait encore. AWS refusait (`DependencyViolation`) et Terraform réessayait en boucle donc nous avons retiré la règle à la main, puis relancé avec `terraform apply`.
+
+
+## Phase 4 : Packaging de l'application
+
+![Schema Phase 4](./resources/Phase4.svg)
+
+### Choix techniques
+
+L'application est maintenant livrée sous forme d'image Docker stockée dans Amazon ECR. Les serveurs web de l'Auto Scaling group récupèrent l'image au démarrage et la lancent.
+
+Pour le Dockerfile on a choisi `node:24-alpine` comme image de base car la version 24 de node est une LTS et les images alpines sont légères. L'image installe les dépendences avant la copie du code pour optimiser le cache avec la commande `npm ci --omit=dev`. Le module `aws-sdk` n'est pas dans le package.json et est ajouté avec `npm install --no-save --omit=dev aws-sdk@2`, comme dans les user data précédents. On utilise l'utilisateur node pour lancer le'application afin de limiter les privilèges.
+Le registry est créé par terraform avec un scan de vulnétabilité à chaque push d'une image, et il ne garde que les 5 dernièes images pour ne pas consommer trop de stockage.
+Pour tester l'application en local on a ajouté un compose.
+Pour déployer sur un EC2 le script 4 installe docker et amazon-ecr-credential-helper, récupère l'image et lance le conteneur. 
+
+Commandes utilisées pour construire et publier l'image :
+
+```bash
+REPO=$(terraform output -raw ecr_repository_url)
+aws ecr get-login-password | docker login --username AWS --password-stdin ${REPO%%/*}
+docker build --provenance=false -t $REPO:1.0.0 -t $REPO:latest app/
+docker push $REPO:1.0.0 && docker push $REPO:latest
+```
+
+### Résultats obtenus
+
+- Le scan ECR ne remonte aucune vulnérabilité sur l'image push sur le registry.
+- L'application fonctionne en locale avec `docker compose up`.
+- Sur AWS, les deux instances du load balancer ont été remplacées par des instances qui exécutent l'image `school-web:1.0.0`, l'application fonctionne normalement.
+
+### Problèmes rencontrés
+
+- Dans l'image, l'utilisateur `node` ne pouvait pas lire les fichiers (`permission denied` au démarrage). On a corrigé avec `COPY --chmod=a+rX`.
+- Le compte lab bloque les rolling update des instances donc une nouvelle version ne s'applique qu'aux instances nouvellement lancées. Pour tester, on a dû terminer les anciennes instances et laisser le load balancer les remplacer par des instances utilisant la nouvelle version.

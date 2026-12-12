@@ -13,7 +13,17 @@ resource "aws_launch_template" "web" {
     security_groups             = [aws_security_group.web.id]
   }
 
-  user_data = filebase64("${path.module}/UserdataScript-phase-3.sh")
+  # IMDSv2 only; hop limit 2 so the container can reach the metadata service
+  # (instance role credentials, used to read the database secret)
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
+  user_data = base64encode(templatefile("${path.module}/UserdataScript-phase-4.sh", {
+    image = "${aws_ecr_repository.web.repository_url}:${var.app_image_tag}"
+  }))
 
   tag_specifications {
     resource_type = "instance"
@@ -38,13 +48,6 @@ resource "aws_autoscaling_group" "web" {
   launch_template {
     id      = aws_launch_template.web.id
     version = aws_launch_template.web.latest_version
-  }
-
-  instance_refresh {
-    strategy = "Rolling"
-    preferences {
-      min_healthy_percentage = 50
-    }
   }
 
   depends_on = [aws_secretsmanager_secret_version.db]
