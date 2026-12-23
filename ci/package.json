@@ -1,0 +1,8 @@
+{
+  "name": "school-web-ci",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "loadtest": "^8.2.1"
+  }
+}

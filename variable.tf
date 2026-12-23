@@ -23,9 +23,9 @@ variable "asg_cpu_target" {
 }
 
 variable "app_image_tag" {
-  description = "Tag of the app image (in the ECR repository) run by the web servers"
+  description = "Tag of the app image in ECR; resolved to its digest for the web servers. The CI/CD pipeline moves \"latest\" to each validated build."
   type        = string
-  default     = "1.0.0"
+  default     = "latest"
 }
 
 variable "db_username" {

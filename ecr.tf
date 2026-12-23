@@ -24,3 +24,8 @@ resource "aws_ecr_lifecycle_policy" "web" {
     }]
   })
 }
+
+data "aws_ecr_image" "app" {
+  repository_name = aws_ecr_repository.web.name
+  image_tag       = var.app_image_tag
+}

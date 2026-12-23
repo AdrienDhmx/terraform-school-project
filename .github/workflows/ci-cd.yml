@@ -1,0 +1,204 @@
+name: CI/CD
+
+# Pull requests: build + quality + load test (no AWS access needed).
+# Push on main (or manual run): + package (push to ECR) + deploy (terraform apply).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Never run two deployments at the same time (shared Terraform state)
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: school-web
+  LOCAL_IMAGE: school-web:local
+  APP_HOST_PORT: "8080"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Build the Docker image
+        run: docker build --provenance=false -t "$LOCAL_IMAGE" app/
+
+      - name: Save the image for the next jobs
+        run: docker save "$LOCAL_IMAGE" | gzip > image.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar.gz
+          retention-days: 1
+
+  quality:
+    name: Quality tests
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform format
+        run: terraform fmt -check -recursive
+
+      - name: Terraform validate
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: Dependency audit (npm audit)
+        working-directory: app
+        continue-on-error: true
+        run: |
+          {
+            echo '### npm audit'
+            echo '```'
+            npm audit --omit=dev || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          npm audit --omit=dev --audit-level=critical
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+
+      - name: Start the app and a MySQL database
+        run: |
+          gunzip -c image.tar.gz | docker load
+          docker compose -f app/docker-compose.yml up -d --no-build --wait
+
+      - name: Smoke test (view, add, update, delete)
+        run: ci/smoke-test.sh "http://localhost:$APP_HOST_PORT"
+
+      - name: App logs
+        if: failure()
+        run: docker compose -f app/docker-compose.yml logs
+
+  load-test:
+    name: Load test
+    needs: quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ci/package-lock.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+
+      - name: Start the app and a MySQL database
+        run: |
+          gunzip -c image.tar.gz | docker load
+          docker compose -f app/docker-compose.yml up -d --no-build --wait
+
+      - name: Load test (loadtest, fails above 1 % errors or p95 > 500 ms)
+        working-directory: ci
+        run: |
+          npm ci
+          node load-test.mjs "http://localhost:$APP_HOST_PORT/"
+
+  package:
+    name: Package (push to ECR)
+    needs: quality
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push the image tagged with the commit SHA
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+        run: |
+          gunzip -c image.tar.gz | docker load
+          docker tag "$LOCAL_IMAGE" "$IMAGE"
+          docker push "$IMAGE"
+
+  deploy:
+    name: Deploy to production
+    needs: [package, load-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+
+      - name: Promote the image to "latest"
+        run: |
+          MANIFEST=$(aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$GITHUB_SHA" --query 'images[0].imageManifest' --output text)
+          aws ecr put-image --repository-name "$ECR_REPOSITORY" --image-tag latest \
+            --image-manifest "$MANIFEST" >/dev/null 2>err.txt \
+            || grep -q ImageAlreadyExistsException err.txt # already "latest": nothing to do
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform apply
+        run: |
+          terraform init -input=false
+          terraform apply -input=false -auto-approve
+          {
+            echo "### Deployment"
+            echo "- App: $(terraform output -raw app_url)"
+            echo "- Image: \`$(terraform output -raw app_image)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check production is up
+        run: |
+          URL=$(terraform output -raw app_url)
+          for path in / /students; do
+            code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$URL$path" || true)
+            echo "$path -> $code"
+            [ "$code" = "200" ] || exit 1
+          done

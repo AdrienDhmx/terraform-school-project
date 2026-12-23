@@ -22,7 +22,7 @@ resource "aws_launch_template" "web" {
   }
 
   user_data = base64encode(templatefile("${path.module}/UserdataScript-phase-4.sh", {
-    image = "${aws_ecr_repository.web.repository_url}:${var.app_image_tag}"
+    image = "${aws_ecr_repository.web.repository_url}@${data.aws_ecr_image.app.image_digest}"
   }))
 
   tag_specifications {

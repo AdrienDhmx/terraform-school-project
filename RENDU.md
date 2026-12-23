@@ -128,3 +128,46 @@ docker push $REPO:1.0.0 && docker push $REPO:latest
 
 - Dans l'image, l'utilisateur `node` ne pouvait pas lire les fichiers (`permission denied` au démarrage). On a corrigé avec `COPY --chmod=a+rX`.
 - Le compte lab bloque les rolling update des instances donc une nouvelle version ne s'applique qu'aux instances nouvellement lancées. Pour tester, on a dû terminer les anciennes instances et laisser le load balancer les remplacer par des instances utilisant la nouvelle version.
+
+
+## Phase 5 : Mise en place d'une pipeline CI/CD
+
+![Schema Phase 5](./resources/Phase5.svg)
+
+### Choix techniques
+
+Le code est hébergé sur GitHub, on a donc choisi GitHub Actions. La pipeline (`.github/workflows/ci-cd.yml`) est découpée en 5 jobs :
+
+1. **Build :** `npm ci` puis construction de l'image Docker, sauvegardée en artefact pour les jobs suivants. L'image n'est construite qu'une seule fois, c'est la même image qui est testée puis déployée.
+2. **Tests qualité :** `terraform fmt` et `terraform validate`, `npm audit`, puis un smoke test (`ci/smoke-test.sh`) qui lance l'image avec une base MySQL grâce au compose de la phase 4 et vérifie l'affichage, l'ajout, la modification et la suppression d'un étudiant.
+3. **Packaging :** push de l'image sur ECR avec le SHA du commit comme tag.
+4. **Test de charge :** `loadtest` (le même outil que le *Script-2*) sur l'image lancée dans le runner GitHub, à 200 req/s pendant 60 s. Le script `ci/load-test.mjs` fait échouer le job si plus de 1 % des requêtes échouent ou si le p95 dépasse 500 ms. Le test tourne dans le runner et pas sur AWS pour ne pas consommer de crédits du lab.
+5. **Déploiement :** le tag `latest` est déplacé sur l'image validée, puis `terraform apply` met à jour le modèle de lancement. Un dernier contrôle vérifie que l'application répond via le load balancer.
+
+Sur une pull request, seuls les jobs 1, 2 et 4 sont lancés car ils n'ont pas besoin d'accès à AWS. La pipeline complète est lancée sur un push sur `main`. Le job de déploiement utilise l'environnement GitHub `production`, ce qui permet d'exiger une validation manuelle avant de déployer.
+
+Pour que la pipeline puisse lancer Terraform, l'état est maintenant stocké dans un bucket S3 (`backend.tf`). Le bucket est créé une seule fois à la main, puis l'état local est migré :
+
+```bash
+aws s3api create-bucket --bucket school-devops-tfstate-187556037909
+aws s3api put-bucket-versioning --bucket school-devops-tfstate-187556037909 \
+  --versioning-configuration Status=Enabled
+terraform init -migrate-state
+```
+
+Terraform ne prend plus un tag d'image en variable : il résout le tag `latest` d'ECR en *digest* (`data "aws_ecr_image"`), et le modèle de lancement référence l'image par ce digest. Un `terraform apply` lancé depuis un poste déploie donc la même image que la pipeline, au lieu de revenir à une ancienne version, et les instances exécutent exactement l'image qui a été testée.
+
+Les identifiants AWS sont stockés dans les secrets GitHub (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), avec le mot de passe de la base (`DB_PASSWORD`).
+
+### Résultats obtenus
+
+- Le smoke test et le test de charge passent en local sur l'image lancée avec le compose : 12 000 requêtes à 200 req/s, aucune erreur, p95 à 1 ms. Les deux scripts échouent bien quand l'application ne répond pas.
+- Le workflow est validé par actionlint (qui lance aussi shellcheck sur les scripts).
+
+// TODO: résultat déploiement avec CI/CD
+
+### Problèmes rencontrés
+
+- **Identifiants temporaires :** le lab AWS Academy ne fournit que des identifiants temporaires, qui expirent à chaque fin de session. Il faut donc remettre à jour les trois secrets AWS dans GitHub à chaque nouvelle session. Avec un vrai compte AWS, on utiliserait plutôt OIDC (un rôle IAM assumé par GitHub Actions, sans secret stocké).
+- **Vulnérabilités des dépendances :** `npm audit` remonte 13 vulnérabilités (2 critiques, 8 hautes), notamment dans `mysql2` et `validator`. Elles viennent du code fourni, que l'on doit utiliser tel quel. L'audit ne bloque donc pas la pipeline mais le rapport est affiché dans le résumé du job.
+- **Pas de rolling update :** comme en phase 4, le déploiement met à jour le modèle de lancement mais les instances déjà lancées gardent l'ancienne image. Seules les nouvelles instances (scale out ou remplacement d'une instance défaillante) exécutent la nouvelle version.
